@@ -1,0 +1,179 @@
+Step 0: Prerequisites
+1️⃣ AWS CLI
+
+Make sure AWS CLI is installed on your local machine or master node:
+
+aws --version
+# Should show aws-cli/2.x
+
+
+Configure AWS CLI with your credentials:
+
+aws configure
+
+
+You’ll need:
+
+AWS Access Key ID / Secret
+
+Default region (e.g., us-east-1)
+
+Default output (json)
+
+2️⃣ Required Linux Packages on Master Node
+sudo apt update
+sudo apt install -y jq unzip python3-pip git
+pip3 install torch torchvision kaggle
+
+
+jq → parse AWS CLI JSON outputs
+
+unzip → unzip Kaggle datasets
+
+kaggle → download ImageNet-1K
+
+3️⃣ Kaggle API Setup
+
+Go to Kaggle Account
+ → Create API Token → download kaggle.json.
+
+Place it in ~/.kaggle/kaggle.json and set permissions:
+
+mkdir -p ~/.kaggle
+cp /path/to/kaggle.json ~/.kaggle/
+chmod 600 ~/.kaggle/kaggle.json
+
+
+This allows automatic dataset downloads from Kaggle.
+
+4️⃣ Security Group Setup
+
+Create a security group (SG) allowing:
+
+TCP port 12345 → PyTorch DDP master-worker communication
+
+Lustre NFS traffic: TCP port 988 → FSx Lustre
+
+SSH port 22
+
+Apply this SG to all 8 EC2 instances.
+
+5️⃣ Passwordless SSH Between Nodes
+
+Generate SSH key on master:
+
+ssh-keygen -t rsa -b 4096 -f ~/.ssh/id_rsa -N ""
+
+
+Copy public key to all nodes:
+
+for node in 10.0.0.10 10.0.0.11 ... 10.0.0.17; do
+    ssh-copy-id ubuntu@$node
+done
+
+
+Verify:
+
+ssh ubuntu@10.0.0.11
+# should login without password
+
+
+This allows scripts to mount FSx and copy files automatically.
+
+6️⃣ EC2 Instances
+
+Launch 8 g4dn.xlarge spot instances:
+
+DLAMI (Deep Learning AMI) → pre-installed PyTorch & GPU drivers
+
+Root volume ≥50 GB (OS + training script)
+
+Assign private IPs (or use internal DNS) for master/worker communication
+
+Step 1: Automated FSx + Kaggle + Dataset + DDP Setup
+
+Use the script I provided earlier: setup_ddp_imagenet.sh
+
+chmod +x setup_ddp_imagenet.sh
+./setup_ddp_imagenet.sh
+
+
+This will:
+
+Create FSx Lustre
+
+Mount FSx on all 8 nodes at /mnt/imagenet
+
+Download and extract ImageNet-1K from Kaggle
+
+Copy DDP training script to all nodes
+
+Step 2: DDP Training Script
+
+Use train_imagenet_ddp_amp_ckpt.py (already copied by setup script).
+
+Key points:
+
+Use DistributedSampler for PyTorch DataLoader
+
+Use AMP (autocast + GradScaler) for mixed precision
+
+Save checkpoints periodically → optionally upload to S3
+
+Example snippet:
+
+train_loader = DataLoader(train_dataset,
+                          batch_size=args.batch_size,
+                          sampler=DistributedSampler(train_dataset),
+                          num_workers=args.workers,
+                          pin_memory=True)
+
+scaler = torch.cuda.amp.GradScaler()
+for epoch in range(start_epoch, args.epochs):
+    train_sampler.set_epoch(epoch)
+    for images, labels in train_loader:
+        optimizer.zero_grad()
+        with torch.cuda.amp.autocast():
+            outputs = model(images)
+            loss = criterion(outputs, labels)
+        scaler.scale(loss).backward()
+        scaler.step(optimizer)
+        scaler.update()
+
+Step 3: Launch DDP Training
+
+On master node:
+
+export MASTER_ADDR=10.0.0.10
+export MASTER_PORT=12345
+export WORLD_SIZE=8
+
+python -m torch.distributed.run \
+  --nnodes=8 \
+  --nproc_per_node=1 \
+  --node_rank=0 \
+  --master_addr=$MASTER_ADDR \
+  --master_port=$MASTER_PORT \
+  train_imagenet_ddp_amp_ckpt.py \
+    --data /mnt/imagenet \
+    --epochs 90 \
+    --batch-size 128 \
+    --workers 8 \
+    --save-dir /home/ubuntu/checkpoints \
+    --s3-bucket your-s3-bucket-name \
+    --s3-prefix imagenet/resnet50-run
+
+
+Worker nodes: same command with --node_rank=1..7
+
+Optional: use pdsh / parallel SSH to launch on all nodes automatically.
+
+✅ Benefits of this Workflow
+
+Single dataset copy → FSx Lustre caches hot files → minimal latency
+
+Spot-resilient → checkpoints uploaded to S3
+
+Automatic DDP setup → all nodes mount FSx, run the script, no manual copy
+
+Mixed precision (AMP) → faster training on T4 GPUs
